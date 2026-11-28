@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -55,6 +56,14 @@ class MaterialStore(
         for (slot in Slot.entries) prefs.getString("slot." + slot.name, null)?.let { put(slot, it) }
     }
 
+    /** Per-map region of its source image, as fractions; absent means the whole image. */
+    private val crops = HashMap<Slot, RectF>().apply {
+        for (slot in Slot.entries) {
+            val v = prefs.getString("crop." + slot.name, null)?.split(',')?.mapNotNull { it.toFloatOrNull() }
+            if (v != null && v.size == 4) put(slot, RectF(v[0], v[1], v[2], v[3]))
+        }
+    }
+
     // Worker-side cache of the last packed textures, so a shape change is cheap.
     private var cache: Triple<Image, Image, Image>? = null
     private var cacheRough = false
@@ -66,6 +75,7 @@ class MaterialStore(
         uris.forEach { keep(it) }
         sources = uris.map { it.toString() }
         overrides.clear()
+        crops.clear()
         prefs.edit().clear().putString("sources", sources.joinToString("\n")).apply()
         rebuild(true, now = true)
     }
@@ -73,13 +83,59 @@ class MaterialStore(
     fun setOverride(slot: Slot, uri: Uri) {
         keep(uri)
         overrides[slot] = uri.toString()
-        prefs.edit().putString("slot." + slot.name, uri.toString()).apply()
+        // A newly picked file starts out whole.
+        crops.remove(slot)
+        prefs.edit().putString("slot." + slot.name, uri.toString()).remove("crop." + slot.name).apply()
+        rebuild(true, now = true)
+    }
+
+    /** Removes a map (it falls back to its default) until a file is picked for it again. */
+    fun removeSlot(slot: Slot) {
+        overrides[slot] = NONE
+        prefs.edit().putString("slot." + slot.name, NONE).apply()
+        rebuild(true, now = true)
+    }
+
+    /** Uses only [rect] (fractions of the image) of this map's file; null for the whole image. */
+    fun setCrop(slot: Slot, rect: RectF?) {
+        val edit = prefs.edit()
+        if (rect == null) {
+            crops.remove(slot)
+            edit.remove("crop." + slot.name)
+        } else {
+            crops[slot] = rect
+            edit.putString("crop." + slot.name, "${rect.left},${rect.top},${rect.right},${rect.bottom}")
+        }
+        edit.apply()
+        rebuild(true, now = true)
+    }
+
+    /**
+     * One image holding four maps in a 2x2 grid: colour, normal / roughness, AO.
+     * Each quarter is pulled in slightly so the seam between them never shows.
+     */
+    fun setAtlas(uri: Uri) {
+        keep(uri)
+        sources = emptyList()
+        overrides.clear()
+        crops.clear()
+        val edit = prefs.edit().clear()
+        val layout = listOf(Slot.COLOR, Slot.NORMAL, Slot.ROUGH, Slot.AO)
+        for ((i, slot) in layout.withIndex()) {
+            overrides[slot] = uri.toString()
+            crops[slot] = quarter(i)
+            val r = quarter(i)
+            edit.putString("slot." + slot.name, uri.toString())
+                .putString("crop." + slot.name, "${r.left},${r.top},${r.right},${r.bottom}")
+        }
+        edit.apply()
         rebuild(true, now = true)
     }
 
     fun clear() {
         sources = emptyList()
         overrides.clear()
+        crops.clear()
         prefs.edit().clear().apply()
         rebuild(true, now = true)
     }
@@ -145,11 +201,13 @@ class MaterialStore(
         if (found.isEmpty() && sources.size == 1 && !displayName(Uri.parse(sources[0])).lowercase().endsWith(".zip")) {
             found[Slot.COLOR] = Found(sources[0], displayName(Uri.parse(sources[0])))
         }
-        for ((slot, ref) in overrides) found[slot] = Found(ref, displayName(Uri.parse(ref)))
+        for ((slot, ref) in overrides) {
+            if (ref == NONE) found.remove(slot) else found[slot] = Found(ref, displayName(Uri.parse(ref)))
+        }
         found[Slot.NORMAL]?.let { dx = isDx(it.name) }
 
         val maxRes = Settings[P.MAX_RES].roundToInt()
-        fun load(slot: Slot): Bitmap? = found[slot]?.let { decode(read(it.ref), maxRes) }
+        fun load(slot: Slot): Bitmap? = found[slot]?.let { decode(read(it.ref), maxRes, crops[slot]) }
 
         val color = load(Slot.COLOR) ?: if (found.isEmpty()) checker() else solid(200, 200, 200)
         val normal = load(Slot.NORMAL)
@@ -193,7 +251,8 @@ class MaterialStore(
         cache = Triple(jpeg(color), jpeg(ormBitmap), jpeg(normalBitmap))
 
         return found.mapValues { (slot, f) ->
-            if (slot == Slot.NORMAL && dx) "${f.name} (DirectX, перевернуто)" else f.name
+            val area = crops[slot]?.let { " [${describe(it)}]" } ?: ""
+            if (slot == Slot.NORMAL && dx) "${f.name}$area (DirectX, перевернуто)" else f.name + area
         }.toSortedMap(compareBy { it.ordinal })
     }
 
@@ -241,18 +300,29 @@ class MaterialStore(
         return out
     }
 
-    /** Decodes within [maxRes] and applies the crop window from the settings. */
-    private fun decode(bytes: ByteArray, maxRes: Int): Bitmap {
+    /**
+     * Decodes within [maxRes]: first the map's own [region] of the file, then the
+     * global crop window from the settings inside that.
+     */
+    private fun decode(bytes: ByteArray, maxRes: Int, region: RectF?): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         require(bounds.outWidth > 0) { "Формат не підтримується (потрібні JPG/PNG/WebP)" }
         val size = Settings[P.CROP_SIZE]
+        val part = region?.let { max(it.width(), it.height()) } ?: 1f
         var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) * size / (sample * 2) >= maxRes) sample *= 2
-        val full = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+        while (max(bounds.outWidth, bounds.outHeight) * part * size / (sample * 2) >= maxRes) sample *= 2
+        var full = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         })!!
+        if (region != null) {
+            val l = (region.left.coerceIn(0f, 1f) * full.width).roundToInt()
+            val t = (region.top.coerceIn(0f, 1f) * full.height).roundToInt()
+            val r = (region.right.coerceIn(0f, 1f) * full.width).roundToInt().coerceAtLeast(l + 1)
+            val b = (region.bottom.coerceIn(0f, 1f) * full.height).roundToInt().coerceAtLeast(t + 1)
+            full = Bitmap.createBitmap(full, l, t, (r - l).coerceAtMost(full.width - l), (b - t).coerceAtMost(full.height - t))
+        }
         var out = full
         if (size < 0.999f) {
             val cw = max(1, (full.width * size).roundToInt())
@@ -313,7 +383,25 @@ class MaterialStore(
         uri.lastPathSegment ?: uri.toString()
     }
 
-    private companion object {
-        val IGNORED = setOf("height", "disp", "displacement", "bump", "opacity", "alpha", "emission", "emissive", "preview", "thumb", "sphere", "cube")
+    companion object {
+        const val NONE = "none"
+        private const val INSET = 0.004f
+
+        /** Quarter [i] of a 2x2 grid (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right). */
+        fun quarter(i: Int): RectF {
+            val x = (i % 2) * 0.5f
+            val y = (i / 2) * 0.5f
+            return RectF(x + INSET, y + INSET, x + 0.5f - INSET, y + 0.5f - INSET)
+        }
+
+        fun describe(r: RectF): String {
+            for (i in 0 until 4) {
+                val q = quarter(i)
+                if (q.left == r.left && q.top == r.top) return arrayOf("↖", "↗", "↙", "↘")[i]
+            }
+            return "кроп"
+        }
+
+        private val IGNORED = setOf("height", "disp", "displacement", "bump", "opacity", "alpha", "emission", "emissive", "preview", "thumb", "sphere", "cube")
     }
 }

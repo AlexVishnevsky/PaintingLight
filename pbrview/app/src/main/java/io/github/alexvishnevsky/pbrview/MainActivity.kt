@@ -182,6 +182,11 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
             if (uri != null && slot != null) store.setOverride(slot, uri)
         }
 
+    private val pickAtlas =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri != null) store.setAtlas(uri)
+        }
+
     private val pickTypes = arrayOf("image/*", "application/zip", "application/x-zip-compressed")
 
     private val cameraPermission =
@@ -446,6 +451,7 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
             "Відкрити текстури / ZIP" to { pickFiles.launch(pickTypes) },
             "Тестовий" to { store.clear() },
         ))
+        column.addView(row("Атлас 2×2: колір, нормаль / шорсткість, AO" to { pickAtlas.launch(pickTypes) }))
         fun shape(v: Int): () -> Unit = {
             Settings[P.SHAPE] = v.toFloat()
             store.rebuild(false, now = true)
@@ -462,6 +468,28 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
         return column
     }
 
+    private fun slotMenu(slot: MaterialStore.Slot) {
+        val items = arrayOf(
+            "Вибрати файл…", "Ціле зображення",
+            "Ліва верхня чверть ↖", "Права верхня чверть ↗", "Ліва нижня чверть ↙", "Права нижня чверть ↘",
+            "Прибрати карту",
+        )
+        android.app.AlertDialog.Builder(this)
+            .setTitle(slot.title)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        pickSlot = slot
+                        pickOne.launch(pickTypes)
+                    }
+                    1 -> store.setCrop(slot, null)
+                    in 2..5 -> store.setCrop(slot, MaterialStore.quarter(which - 2))
+                    else -> store.removeSlot(slot)
+                }
+            }
+            .show()
+    }
+
     private fun refreshSlots() {
         val list = slotsView ?: return
         if (!::store.isInitialized) return
@@ -474,11 +502,8 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
                 setTextColor(if (name != null) Color.WHITE else Color.GRAY)
                 textSize = 13f
                 setPadding(0, (5 * density).toInt(), 0, (5 * density).toInt())
-                // Tap a row to pick that map by hand.
-                setOnClickListener {
-                    pickSlot = slot
-                    pickOne.launch(pickTypes)
-                }
+                // Tap a row to pick that map by hand or choose its part of the image.
+                setOnClickListener { slotMenu(slot) }
             })
         }
     }
