@@ -1,0 +1,54 @@
+name: PBR View APK
+
+on:
+  push:
+    paths:
+      - "pbrview/**"
+      - ".github/workflows/pbrview-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pbrview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pbrview
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/pbrview.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pbrview-apk
+          path: ${{ runner.temp }}/pbrview.apk
+
+      # A single rolling release, so the newest APK always has the same
+      # download link and can be opened straight from a phone.
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete pbrview-latest --cleanup-tag --yes || true
+          gh release create pbrview-latest "$RUNNER_TEMP/pbrview.apk" \
+            --target "$GITHUB_SHA" \
+            --title "PBR View (build ${GITHUB_RUN_NUMBER})" \
+            --notes "Automatic build of ${GITHUB_SHA} from ${GITHUB_REF_NAME}."
