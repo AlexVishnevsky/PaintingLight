@@ -470,7 +470,7 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
 
     private fun slotMenu(slot: MaterialStore.Slot) {
         val items = arrayOf(
-            "Вибрати файл…", "Ціле зображення",
+            "Вибрати файл…", "Кути / перспектива…", "Ціле зображення",
             "Ліва верхня чверть ↖", "Права верхня чверть ↗", "Ліва нижня чверть ↙", "Права нижня чверть ↘",
             "Прибрати карту",
         )
@@ -482,8 +482,14 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
                         pickSlot = slot
                         pickOne.launch(pickTypes)
                     }
-                    1 -> store.setCrop(slot, null)
-                    in 2..5 -> store.setCrop(slot, MaterialStore.quarter(which - 2))
+                    1 -> {
+                        settingsPanel?.visibility = AndroidView.GONE
+                        QuadEditor.open(this, root, store, slot) {
+                            settingsPanel?.visibility = AndroidView.VISIBLE
+                        }
+                    }
+                    2 -> store.setQuad(slot, null)
+                    in 3..6 -> store.setQuad(slot, MaterialStore.quarter(which - 3))
                     else -> store.removeSlot(slot)
                 }
             }
