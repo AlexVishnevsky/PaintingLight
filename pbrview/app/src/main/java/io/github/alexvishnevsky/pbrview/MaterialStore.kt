@@ -21,7 +21,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /** A finished asset plus what the live material parameters need to know about it. */
-class BuiltMaterial(val glb: ByteBuffer, val hasRough: Boolean, val hasMetal: Boolean)
+class BuiltMaterial(val glb: ByteBuffer, val hasRough: Boolean, val hasMetal: Boolean, val displaced: Boolean)
 
 /**
  * Turns whatever the user picked (loose image files and/or texture-pack ZIPs)
@@ -44,6 +44,7 @@ class MaterialStore(
         METAL("Металевість", setOf("metalness", "metallic", "metal", "met")),
         AO("Ambient occlusion", setOf("ao", "ambientocclusion", "occlusion", "occ")),
         ARM("Пакет AO/Rough/Metal", setOf("arm", "orm")),
+        HEIGHT("Висота (рельєф)", setOf("height", "heightmap", "disp", "displacement", "displace", "bump", "depth")),
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -79,6 +80,8 @@ class MaterialStore(
     private var cache: Triple<Image, Image, Image>? = null
     private var cacheRough = false
     private var cacheMetal = false
+    private var cacheHeight: HeightField? = null
+    private var cacheHasNormal = false
     private var pendingRepack = true
     private val debounced = Runnable { submit() }
 
@@ -181,7 +184,15 @@ class MaterialStore(
                 var names: Map<Slot, String>? = null
                 if (repack || cache == null) names = pack()
                 val (c, o, n) = cache!!
-                val built = BuiltMaterial(Shapes.glb(shape, c, o, n), cacheRough, cacheMetal)
+                val field = cacheHeight
+                val amount = Settings[P.DISP]
+                val disp = if (field != null && amount != 0f) {
+                    Displacement(field, amount, Settings[P.DISP_MID], Settings[P.TILE], Settings[P.UV_ROT], !cacheHasNormal)
+                } else {
+                    null
+                }
+                val res = Settings[P.MESH_RES].roundToInt()
+                val built = BuiltMaterial(Shapes.glb(shape, res, c, o, n, disp), cacheRough, cacheMetal, disp != null)
                 main.post {
                     if (names != null) {
                         assigned.clear()
@@ -239,6 +250,13 @@ class MaterialStore(
         val metal = load(Slot.METAL)
         val ao = load(Slot.AO)
         val arm = load(Slot.ARM)
+        val height = load(Slot.HEIGHT) ?: when (Settings[P.HEIGHT_FROM].roundToInt()) {
+            1 -> ao ?: arm
+            2 -> found[Slot.COLOR]?.let { color }
+            else -> null
+        }
+        cacheHeight = height?.let { heightField(it) }
+        cacheHasNormal = normal != null
 
         // Packed map: every channel at one size, taken from the first map present.
         val ref = listOfNotNull(rough, gloss, metal, ao, arm).firstOrNull()
@@ -370,6 +388,44 @@ class MaterialStore(
         return out
     }
 
+    /** Luminance of [b] at up to 1024 px, softened by the blur setting. */
+    private fun heightField(b: Bitmap): HeightField {
+        val longest = max(b.width, b.height)
+        val s = if (longest > 1024) {
+            val k = 1024f / longest
+            Bitmap.createScaledBitmap(b, max(1, (b.width * k).roundToInt()), max(1, (b.height * k).roundToInt()), true)
+        } else {
+            b
+        }
+        val w = s.width
+        val h = s.height
+        val p = IntArray(w * h)
+        s.getPixels(p, 0, w, 0, 0, w, h)
+        var data = FloatArray(w * h) {
+            val c = p[it]
+            (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+        }
+        // Separable box blur, wrapping like the texture does.
+        val radius = Settings[P.HEIGHT_BLUR].roundToInt()
+        if (radius > 0) {
+            val tmp = FloatArray(w * h)
+            val n = 2 * radius + 1
+            for (y in 0 until h) for (x in 0 until w) {
+                var sum = 0f
+                for (k in -radius..radius) sum += data[y * w + Math.floorMod(x + k, w)]
+                tmp[y * w + x] = sum / n
+            }
+            val out = FloatArray(w * h)
+            for (y in 0 until h) for (x in 0 until w) {
+                var sum = 0f
+                for (k in -radius..radius) sum += tmp[Math.floorMod(y + k, h) * w + x]
+                out[y * w + x] = sum / n
+            }
+            data = out
+        }
+        return HeightField(w, h, data)
+    }
+
     /** Maps the quad's corners onto a rectangle of roughly the quad's own size. */
     private fun warp(src: Bitmap, q: FloatArray): Bitmap {
         val p = FloatArray(8) { if (it % 2 == 0) q[it] * src.width else q[it] * src.height }
@@ -451,6 +507,6 @@ class MaterialStore(
             return if (rect) "кроп" else "перспектива"
         }
 
-        private val IGNORED = setOf("height", "disp", "displacement", "bump", "opacity", "alpha", "emission", "emissive", "preview", "thumb", "sphere", "cube")
+        private val IGNORED = setOf("opacity", "alpha", "emission", "emissive", "preview", "thumb", "sphere", "cube")
     }
 }

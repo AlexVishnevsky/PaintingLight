@@ -111,6 +111,10 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
     private var environment: EnvironmentMap? = null
     private var fallbackLight: IndirectLight? = null
     private var sun = 0
+    /** Key light with shadows, fixed to the screen, so relief reads as volume. */
+    private var keyLight = 0
+    private var keyInScene = false
+    private val keyDir = FloatArray(8)
     private var swapChain: SwapChain? = null
 
     private lateinit var materialProvider: UbershaderProvider
@@ -331,6 +335,21 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
         applyRenderSettings()
 
         if (safeLevel < 3) {
+            Diagnostics.stage(this, "key light")
+            keyLight = EntityManager.get().create()
+            LightManager.Builder(LightManager.Type.DIRECTIONAL)
+                .color(1f, 0.97f, 0.92f)
+                .intensity(1.5f)
+                .direction(0f, 0f, -1f)
+                .castShadows(true)
+                .shadowOptions(LightManager.ShadowOptions().apply {
+                    mapSize = 2048
+                    screenSpaceContactShadows = true
+                    stepCount = 16
+                    maxShadowDistance = 0.02f
+                    normalBias = 0.5f
+                })
+                .build(engine, keyLight)
             Diagnostics.stage(this, "environment map")
             environment = EnvironmentMap(engine, scene).also {
                 it.fillStudio()
@@ -397,6 +416,14 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
         flashlight = asset
         scene.addEntities(asset.entities)
         flashlightEntities = asset.entities.toSet()
+        val rm = engine.renderableManager
+        for (e in asset.entities) {
+            if (!rm.hasComponent(e)) continue
+            val ri = rm.getInstance(e)
+            rm.setCastShadows(ri, true)
+            rm.setReceiveShadows(ri, true)
+            rm.setScreenSpaceContactShadows(ri, Settings.on(P.CONTACT))
+        }
         material = asset.instance.materialInstances.firstOrNull()
         hasRough = built.hasRough
         hasMetal = built.hasMetal
@@ -578,7 +605,8 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
         if (!running) return
         when (param) {
             null, P.CROP_SIZE, P.CROP_X, P.CROP_Y, P.MAX_RES, P.NORMAL_FLIP -> store.rebuild(true, now = param == null)
-            P.SHAPE -> store.rebuild(false)
+            P.HEIGHT_FROM, P.HEIGHT_BLUR -> store.rebuild(true)
+            P.SHAPE, P.DISP, P.DISP_MID, P.MESH_RES, P.TILE, P.UV_ROT, P.CONTACT -> store.rebuild(false)
             else -> Unit
         }
         layoutFlashlight()
@@ -640,6 +668,8 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
         val tm = engine.transformManager
         tm.setTransform(tm.getInstance(flashlight.root), modelMatrix)
 
+        updateKeyLight()
+
         if (renderer.beginFrame(chain, frameTimeNanos)) {
             renderer.render(view)
             renderer.endFrame()
@@ -654,6 +684,29 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
             cameraStarting = false
             Diagnostics.started(this)
         }
+    }
+
+    private fun updateKeyLight() {
+        if (keyLight == 0) return
+        val want = Settings.on(P.SUN)
+        if (want != keyInScene) {
+            if (want) scene.addEntity(keyLight) else scene.removeEntity(keyLight)
+            keyInScene = want
+        }
+        if (!want) return
+        // Direction in device space: azimuth around the screen, elevation above
+        // it; the light shines from there towards the glass.
+        val az = Math.toRadians(Settings[P.SUN_AZ].toDouble())
+        val el = Math.toRadians(Settings[P.SUN_EL].toDouble())
+        keyDir[0] = (-Math.cos(el) * Math.cos(az)).toFloat()
+        keyDir[1] = (-Math.cos(el) * Math.sin(az)).toFloat()
+        keyDir[2] = (-Math.sin(el)).toFloat()
+        keyDir[3] = 0f
+        Matrix.multiplyMV(keyDir, 4, deviceSnapshot, 0, keyDir, 0)
+        val lm = engine.lightManager
+        val li = lm.getInstance(keyLight)
+        lm.setDirection(li, keyDir[4], keyDir[5], keyDir[6])
+        lm.setIntensity(li, Settings[P.SUN_INT])
     }
 
     private fun trackEye(dt: Float) {
@@ -936,6 +989,10 @@ class MainActivity : ComponentActivity(), SensorEventListener, Choreographer.Fra
         engine.destroySkybox(skybox)
         environment?.destroy()
         fallbackLight?.let { engine.destroyIndirectLight(it) }
+        if (keyLight != 0) {
+            engine.destroyEntity(keyLight)
+            EntityManager.get().destroy(keyLight)
+        }
         if (sun != 0) {
             engine.destroyEntity(sun)
             EntityManager.get().destroy(sun)
